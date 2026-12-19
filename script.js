@@ -306,7 +306,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     const headers =
       snapshot.length
-        ? Object.keys(snapshot[0])
+        ? snapshotHeaders(snapshot)
         : [];
 
     const rows =
@@ -338,7 +338,8 @@ document.addEventListener("DOMContentLoaded", async function () {
   <div class="meta">
     <strong>Search:</strong> ${escapeAdminHtml(searchInput.value.trim() || "All matching records")}<br>
     <strong>Academic Years:</strong> ${escapeAdminHtml(yearSelect.value || "All Years")}
-    ${throughYearSelect && throughYearSelect.value ? " through " + escapeAdminHtml(throughYearSelect.value) : ""}
+    ${throughYearSelect && throughYearSelect.value ? " through " + escapeAdminHtml(throughYearSelect.value) : ""}<br>
+    ${selectedPerson && personSummary.style.display !== "none" ? escapeAdminHtml(personSummary.textContent.trim()) : ""}
   </div>
   <table>
     <thead><tr>${headers.map(h => `<th>${escapeAdminHtml(h)}</th>`).join("")}</tr></thead>
@@ -1024,8 +1025,8 @@ document.addEventListener("DOMContentLoaded", async function () {
 
           <div class="ctl-admin-field ctl-admin-wide">
             <label for="bulkEventsText">Paste semester events</label>
-            <textarea id="bulkEventsText" rows="10" placeholder="Paste from Excel using columns: Date | Event Type | Topic | Facilitator | Attendees"></textarea>
-            <small>Best method: paste tab-separated rows from Excel. Put multiple attendees in the Attendees cell separated by semicolons.</small>
+            <textarea id="bulkEventsText" rows="10" placeholder="Paste from Excel using columns: Date | Event Type | Topic | Facilitators | Attendees | Contact Hours (optional)"></textarea>
+            <small>Best method: paste tab-separated rows from Excel. Separate multiple facilitators and multiple attendees with semicolons in their respective cells. Contact Hours is an optional sixth column; leave blank if unknown.</small>
           </div>
 
           <div class="ctl-admin-actions">
@@ -1206,14 +1207,21 @@ document.addEventListener("DOMContentLoaded", async function () {
         </div>
 
         <div class="ctl-admin-field ctl-admin-span-2">
-          <label for="${p}Facilitator">Facilitator</label>
-          <input id="${p}Facilitator" type="text" placeholder="First Last or Last, First" required>
+          <label for="${p}Facilitator">Facilitators</label>
+          <textarea id="${p}Facilitator" rows="3" placeholder="One person per line. First Last or Last, First." required></textarea>
+          <small>Enter one or more facilitators, separated by new lines or semicolons.</small>
+        </div>
+
+        <div class="ctl-admin-field">
+          <label for="${p}ContactHours">Contact Hours</label>
+          <input id="${p}ContactHours" type="number" min="0" step="any" placeholder="e.g., 1.5">
+          <small>Leave blank if not recorded.</small>
         </div>
 
         <div class="ctl-admin-field ctl-admin-wide">
           <label for="${p}Participants">Attendees</label>
           <textarea id="${p}Participants" rows="8" placeholder="One person per line. First Last or Last, First."></textarea>
-          <small>Paste the entire attendee list at once. The facilitator is stored separately and will not be duplicated as an attendee.</small>
+          <small>Paste the entire attendee list at once. Facilitators are stored separately and will not be duplicated as attendees.</small>
         </div>
       </div>
     `;
@@ -1597,29 +1605,8 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 
   async function adminFetchPeople() {
-    const {
-      data,
-      error
-    } = await window.ctlSupabase
-      .from("people")
-      .select(
-        "id, first_name, last_name, email"
-      )
-      .order(
-        "last_name",
-        {
-          ascending: true
-        }
-      );
-
-    if (error) {
-      throw new Error(
-        "People could not be loaded: " +
-        error.message
-      );
-    }
-
-    return data || [];
+    const people = await selectAllRows("people", "id, first_name, last_name, email");
+    return people.sort((a, b) => String(a.last_name || "").localeCompare(String(b.last_name || "")));
   }
 
 
@@ -1851,6 +1838,16 @@ document.addEventListener("DOMContentLoaded", async function () {
     return resolved;
   }
 
+  function parseContactHours(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return null;
+    const hours = Number(raw);
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw) || !Number.isFinite(hours) || hours < 0) {
+      throw new Error("Contact hours must be a nonnegative number (or blank).");
+    }
+    return hours;
+  }
+
   function getAdminEventFormValues(
     prefix
   ) {
@@ -1879,10 +1876,12 @@ document.addEventListener("DOMContentLoaded", async function () {
         prefix + "Topic"
       ).value.trim();
 
-    const facilitator =
-      document.getElementById(
-        prefix + "Facilitator"
-      ).value.trim();
+    const facilitators = parseAdminNameList(
+      document.getElementById(prefix + "Facilitator").value
+    );
+    const hoursInput = document.getElementById(prefix + "ContactHours");
+    if (hoursInput.validity.badInput) throw new Error("Enter valid contact hours or leave blank.");
+    const contactHours = parseContactHours(hoursInput.value);
 
     const participants =
       parseAdminNameList(
@@ -1896,10 +1895,10 @@ document.addEventListener("DOMContentLoaded", async function () {
       !semester ||
       !eventType ||
       !topic ||
-      !facilitator
+      !facilitators.length
     ) {
       throw new Error(
-        "Academic year, semester, event type, topic, and facilitator are required."
+        "Academic year, semester, event type, topic, and at least one facilitator are required."
       );
     }
 
@@ -1909,273 +1908,102 @@ document.addEventListener("DOMContentLoaded", async function () {
       semester,
       eventType,
       topic,
-      facilitator,
+      facilitators,
+      contactHours,
       participants
     };
   }
 
 
-  async function adminResolveEventPeople(
-    facilitatorName,
-    participantNames
-  ) {
-    const allNames = [
-      facilitatorName,
-      ...participantNames
-    ];
-
-    const resolved =
-      await adminEnsurePeople(
-        allNames
-      );
-
-    const facilitator =
-      resolved.get(
-        normalizeAdminName(
-          facilitatorName
-        )
-      );
-
-    if (!facilitator) {
-      throw new Error(
-        "Facilitator could not be resolved."
-      );
-    }
-
-    const participantIds =
-      participantNames
-        .map(function (name) {
-          const person =
-            resolved.get(
-              normalizeAdminName(
-                name
-              )
-            );
-
-          return person?.id || null;
-        })
-        .filter(Boolean)
-        .filter(
-          id =>
-            id !== facilitator.id
-        );
-
-    return {
-      facilitator,
-      participantIds: [
-        ...new Set(
-          participantIds
-        )
-      ]
-    };
+  async function adminResolveEventPeople(facilitatorNames, participantNames) {
+    const resolved = await adminEnsurePeople([...facilitatorNames, ...participantNames]);
+    const resolveIds = names => [...new Set(names.map(name => {
+      const person = resolved.get(normalizeAdminName(name));
+      if (!person) throw new Error("Could not resolve " + name);
+      return person.id;
+    }))];
+    const facilitatorIds = resolveIds(facilitatorNames);
+    if (!facilitatorIds.length) throw new Error("At least one facilitator is required.");
+    const participantIds = resolveIds(participantNames).filter(id => !facilitatorIds.includes(id));
+    return {facilitatorIds, participantIds};
   }
 
-
-  async function adminCreateEvent(
-    values
-  ) {
-    const {
-      facilitator,
-      participantIds
-    } = await adminResolveEventPeople(
-      values.facilitator,
-      values.participants
+  async function adminSaveEvent(eventId, values) {
+    const { facilitatorIds, participantIds } = await adminResolveEventPeople(
+      values.facilitators, values.participants
     );
-
-    const {
-      data: event,
-      error: eventError
-    } = await window.ctlSupabase
-      .from("events")
-      .insert({
-        event_date:
-          values.date || null,
-        semester:
-          values.semester,
-        academic_year:
-          values.academicYear,
-        event_type:
-          values.eventType,
-        topic:
-          values.topic,
-        facilitator_id:
-          facilitator.id
-      })
-      .select(
-        "id"
-      )
-      .single();
-
-    if (eventError) {
-      throw new Error(
-        "Event could not be added: " +
-        eventError.message
-      );
-    }
-
-    if (participantIds.length) {
-      const rows =
-        participantIds.map(
-          personId => ({
-            event_id:
-              event.id,
-            person_id:
-              personId
-          })
-        );
-
-      const {
-        error: attendanceError
-      } = await window.ctlSupabase
-        .from("attendance")
-        .insert(rows);
-
-      if (attendanceError) {
-        await window.ctlSupabase
-          .from("events")
-          .delete()
-          .eq(
-            "id",
-            event.id
-          );
-
-        throw new Error(
-          "The event was rolled back because attendance could not be added: " +
-          attendanceError.message
-        );
-      }
-    }
-
-    return event.id;
+    const { data, error } = await window.ctlSupabase.rpc("ctl_save_event", {
+      p_event_id: eventId,
+      p_event_date: values.date || null,
+      p_semester: values.semester,
+      p_academic_year: values.academicYear,
+      p_event_type: values.eventType,
+      p_topic: values.topic,
+      p_contact_hours: values.contactHours,
+      p_facilitator_ids: facilitatorIds,
+      p_participant_ids: participantIds
+    });
+    if (error) throw new Error("Event could not be saved: " + error.message);
+    return data;
   }
 
+  async function adminCreateEvent(values) {
+    return adminSaveEvent(null, values);
+  }
+
+
+  async function fetchAdditionalFacilitators() {
+    const pageSize = 1000;
+    const rows = [];
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await window.ctlSupabase
+        .rpc("ctl_get_additional_facilitators")
+        .order("event_id", {ascending: true})
+        .order("person_id", {ascending: true})
+        .range(from, from + pageSize - 1);
+      if (error) throw new Error("Additional facilitators could not be loaded: " + error.message);
+      rows.push(...(data || []));
+      if (!data || data.length < pageSize) return rows;
+    }
+  }
+
+  function groupAdditionalFacilitators(rows) {
+    const byEvent = new Map();
+    for (const row of rows) {
+      if (!byEvent.has(row.event_id)) byEvent.set(row.event_id, []);
+      byEvent.get(row.event_id).push(row.person_id);
+    }
+    return byEvent;
+  }
+
+  function eventFacilitatorIds(event, byEvent) {
+    return [...new Set([event.facilitator_id, ...(byEvent.get(event.id) || [])].filter(id => id != null))];
+  }
 
   async function adminFetchEventBundle() {
-    const [
-      peopleResult,
-      eventsResult,
-      attendanceResult
-    ] = await Promise.all([
-      window.ctlSupabase
-        .from("people")
-        .select(
-          "id, first_name, last_name, email"
-        ),
-
-      window.ctlSupabase
-        .from("events")
-        .select(
-          "id, event_date, semester, academic_year, event_type, topic, facilitator_id"
-        )
-        .order(
-          "event_date",
-          {
-            ascending: false,
-            nullsFirst: false
-          }
-        ),
-
-      window.ctlSupabase
-        .from("attendance")
-        .select(
-          "id, event_id, person_id"
-        )
+    const [people, events, attendance, additional] = await Promise.all([
+      adminFetchPeople(),
+      selectAllRows("events", "id, event_date, semester, academic_year, event_type, topic, facilitator_id, contact_hours"),
+      selectAllRows("attendance", "id, event_id, person_id"),
+      fetchAdditionalFacilitators()
     ]);
-
-    if (peopleResult.error) {
-      throw new Error(
-        "People could not be loaded: " +
-        peopleResult.error.message
-      );
+    const peopleById = new Map(people.map(p => [p.id, p]));
+    const byEvent = groupAdditionalFacilitators(additional);
+    const attendanceByEvent = new Map();
+    for (const row of attendance) {
+      if (!attendanceByEvent.has(row.event_id)) attendanceByEvent.set(row.event_id, []);
+      attendanceByEvent.get(row.event_id).push(row);
     }
-
-    if (eventsResult.error) {
-      throw new Error(
-        "Events could not be loaded: " +
-        eventsResult.error.message
-      );
-    }
-
-    if (attendanceResult.error) {
-      throw new Error(
-        "Attendance could not be loaded: " +
-        attendanceResult.error.message
-      );
-    }
-
-    const peopleById =
-      new Map();
-
-    (peopleResult.data || [])
-      .forEach(function (person) {
-        peopleById.set(
-          person.id,
-          person
-        );
-      });
-
-    const attendanceByEvent =
-      new Map();
-
-    (attendanceResult.data || [])
-      .forEach(function (row) {
-        if (
-          !attendanceByEvent.has(
-            row.event_id
-          )
-        ) {
-          attendanceByEvent.set(
-            row.event_id,
-            []
-          );
-        }
-
-        attendanceByEvent
-          .get(row.event_id)
-          .push(row);
-      });
-
-    const records =
-      (eventsResult.data || [])
-        .map(function (event) {
-          const facilitator =
-            peopleById.get(
-              event.facilitator_id
-            );
-
-          const attendanceRows =
-            attendanceByEvent.get(
-              event.id
-            ) || [];
-
-          const participants =
-            attendanceRows
-              .map(
-                row =>
-                  peopleById.get(
-                    row.person_id
-                  )
-              )
-              .filter(Boolean)
-              .sort(
-                (a, b) =>
-                  adminDisplayName(a)
-                    .localeCompare(
-                      adminDisplayName(b)
-                    )
-              );
-
-          return {
-            ...event,
-            facilitator,
-            participants,
-            attendanceRows
-          };
-        });
-
-    return sortEventsNewestFirst(
-      records
-    );
+    return sortEventsNewestFirst(events.map(event => {
+      const facilitatorIds = eventFacilitatorIds(event, byEvent);
+      const facilitators = facilitatorIds.map(id => peopleById.get(id)).filter(Boolean);
+      const attendanceRows = attendanceByEvent.get(event.id) || [];
+      const participants = [...new Set(attendanceRows.map(row => row.person_id))]
+        .filter(id => !facilitatorIds.includes(id))
+        .map(id => peopleById.get(id)).filter(Boolean)
+        .sort((a, b) => adminDisplayName(a).localeCompare(adminDisplayName(b)));
+      return { ...event, facilitatorIds, facilitators, participants, attendanceRows };
+    }));
   }
 
 
@@ -2197,6 +2025,14 @@ document.addEventListener("DOMContentLoaded", async function () {
 
   let adminEventRecords = [];
 
+
+  async function refreshPublicAfterWrite() {
+    try { await loadPublicData(true); }
+    catch (error) {
+      console.error(error);
+      setAdminMessage("Saved successfully, but search results could not be refreshed. Reload the page.", true);
+    }
+  }
 
   async function refreshAdminReferenceData() {
     adminEventRecords =
@@ -2484,6 +2320,7 @@ document.addEventListener("DOMContentLoaded", async function () {
           addForm.reset();
 
           await refreshAdminReferenceData();
+          await refreshPublicAfterWrite();
 
         } catch (error) {
           console.error(error);
@@ -2553,78 +2390,24 @@ document.addEventListener("DOMContentLoaded", async function () {
               names
             );
 
-          const existingIds =
-            new Set(
-              record.attendanceRows.map(
-                row =>
-                  row.person_id
-              )
-            );
-
-          const facilitatorId =
-            record.facilitator_id;
-
-          const rows = [];
-
-          names.forEach(
-            name => {
-              const person =
-                resolved.get(
-                  normalizeAdminName(
-                    name
-                  )
-                );
-
-              if (
-                person &&
-                person.id !== facilitatorId &&
-                !existingIds.has(
-                  person.id
-                )
-              ) {
-                rows.push({
-                  event_id:
-                    eventId,
-                  person_id:
-                    person.id
-                });
-
-                existingIds.add(
-                  person.id
-                );
-              }
-            }
+          const personIds = [...new Set(names.map(name => {
+            const person = resolved.get(normalizeAdminName(name));
+            if (!person) throw new Error("Could not resolve " + name);
+            return person.id;
+          }))];
+          const { data: added, error } = await window.ctlSupabase.rpc(
+            "ctl_add_event_attendees", {p_event_id: eventId, p_person_ids: personIds}
           );
-
-          if (!rows.length) {
-            setAdminMessage(
-              "No new attendees were added; everyone listed was already attached to the event."
-            );
+          if (error) throw new Error("Attendance could not be added: " + error.message);
+          if (!added) {
+            setAdminMessage("No new attendees were added; everyone listed was already attached to the event.");
             return;
           }
-
-          const {
-            error
-          } = await window.ctlSupabase
-            .from("attendance")
-            .insert(rows);
-
-          if (error) {
-            throw new Error(
-              "Attendance could not be added: " +
-              error.message
-            );
-          }
-
-          document.getElementById(
-            "newAttendees"
-          ).value = "";
-
-          setAdminMessage(
-            `${rows.length} attendee${rows.length === 1 ? "" : "s"} added successfully.`
-          );
+          document.getElementById("newAttendees").value = "";
+          setAdminMessage(`${added} attendee${added === 1 ? "" : "s"} added successfully.`);
 
           await refreshAdminReferenceData();
+          await refreshPublicAfterWrite();
 
         } catch (error) {
           console.error(error);
@@ -2685,6 +2468,7 @@ document.addEventListener("DOMContentLoaded", async function () {
           );
 
           await refreshAdminReferenceData();
+          await refreshPublicAfterWrite();
 
           loadAdminEditForm(
             eventId
@@ -2732,39 +2516,8 @@ document.addEventListener("DOMContentLoaded", async function () {
         }
 
         try {
-          const {
-            error: attendanceError
-          } = await window.ctlSupabase
-            .from("attendance")
-            .delete()
-            .eq(
-              "event_id",
-              eventId
-            );
-
-          if (attendanceError) {
-            throw new Error(
-              "Attendance could not be removed: " +
-              attendanceError.message
-            );
-          }
-
-          const {
-            error: eventError
-          } = await window.ctlSupabase
-            .from("events")
-            .delete()
-            .eq(
-              "id",
-              eventId
-            );
-
-          if (eventError) {
-            throw new Error(
-              "Event could not be deleted: " +
-              eventError.message
-            );
-          }
+          const { error } = await window.ctlSupabase.rpc("ctl_delete_event", {p_event_id: eventId});
+          if (error) throw new Error("Event could not be deleted: " + error.message);
 
           editForm.style.display =
             "none";
@@ -2774,6 +2527,7 @@ document.addEventListener("DOMContentLoaded", async function () {
           );
 
           await refreshAdminReferenceData();
+          await refreshPublicAfterWrite();
 
         } catch (error) {
           console.error(error);
@@ -2961,9 +2715,9 @@ document.addEventListener("DOMContentLoaded", async function () {
     document.getElementById(
       "editFacilitator"
     ).value =
-      adminDisplayName(
-        record.facilitator
-      );
+      record.facilitators.map(adminDisplayName).join("\n");
+
+    document.getElementById("editContactHours").value = record.contact_hours ?? "";
 
     document.getElementById(
       "editParticipants"
@@ -2979,91 +2733,9 @@ document.addEventListener("DOMContentLoaded", async function () {
   }
 
 
-  async function adminUpdateEvent(
-    eventId,
-    values
-  ) {
-    const {
-      facilitator,
-      participantIds
-    } = await adminResolveEventPeople(
-      values.facilitator,
-      values.participants
-    );
-
-    const {
-      error: eventError
-    } = await window.ctlSupabase
-      .from("events")
-      .update({
-        event_date:
-          values.date || null,
-        semester:
-          values.semester,
-        academic_year:
-          values.academicYear,
-        event_type:
-          values.eventType,
-        topic:
-          values.topic,
-        facilitator_id:
-          facilitator.id
-      })
-      .eq(
-        "id",
-        eventId
-      );
-
-    if (eventError) {
-      throw new Error(
-        "Event details could not be updated: " +
-        eventError.message
-      );
-    }
-
-    const {
-      error: deleteError
-    } = await window.ctlSupabase
-      .from("attendance")
-      .delete()
-      .eq(
-        "event_id",
-        eventId
-      );
-
-    if (deleteError) {
-      throw new Error(
-        "Old attendance could not be replaced: " +
-        deleteError.message
-      );
-    }
-
-    if (participantIds.length) {
-      const rows =
-        participantIds.map(
-          personId => ({
-            event_id:
-              eventId,
-            person_id:
-              personId
-          })
-        );
-
-      const {
-        error: insertError
-      } = await window.ctlSupabase
-        .from("attendance")
-        .insert(rows);
-
-      if (insertError) {
-        throw new Error(
-          "Updated attendance could not be saved: " +
-          insertError.message
-        );
-      }
-    }
+  async function adminUpdateEvent(eventId, values) {
+    return adminSaveEvent(eventId, values);
   }
-
 
 
   function adminDuplicateScore(a, b) {
@@ -3419,7 +3091,7 @@ document.addEventListener("DOMContentLoaded", async function () {
           .filter(function (event) {
             const names = [
               ...(event.participants || []),
-              event.facilitator
+              ...eventFacilitatorNames(event)
             ].filter(Boolean);
 
             return names.some(
@@ -3435,7 +3107,8 @@ document.addEventListener("DOMContentLoaded", async function () {
               id: event.id,
               date: event.date,
               topic: event.topic,
-              facilitator: event.facilitator,
+              facilitators: eventFacilitatorNames(event),
+              contactHours: event.contactHours,
               matchingParticipants:
                 (event.participants || [])
                   .filter(
@@ -3731,13 +3404,19 @@ document.addEventListener("DOMContentLoaded", async function () {
   }
 
 
+  function snapshotHeaders(snapshot) {
+    const keys = Object.keys(snapshot[0] || {});
+    const preferred = ["Date", "Semester", "AY", "Event Type", "Topic", "Facilitator", "Facilitators", "Contact Hours", "Participants", "Total"];
+    return [...preferred.filter(key => keys.includes(key)), ...keys.filter(key => !preferred.includes(key))];
+  }
+
   function certificationSnapshotTable(snapshot) {
     if (!Array.isArray(snapshot) || snapshot.length === 0) {
       return "<p>No result snapshot is available for this request.</p>";
     }
 
     const headers =
-      Object.keys(snapshot[0] || {});
+      snapshotHeaders(snapshot);
 
     return `
       <div style="overflow-x:auto;">
@@ -4135,7 +3814,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     const headers =
       snapshot.length
-        ? Object.keys(snapshot[0])
+        ? snapshotHeaders(snapshot)
         : [];
 
     const certificationDate =
@@ -4201,6 +3880,7 @@ document.addEventListener("DOMContentLoaded", async function () {
     <strong>Academic Years:</strong> ${escapeAdminHtml(range)}<br>
     ${request.semester ? `<strong>Semester:</strong> ${escapeAdminHtml(request.semester)}<br>` : ""}
     ${request.event_type ? `<strong>Event Type:</strong> ${escapeAdminHtml(request.event_type)}<br>` : ""}
+    ${snapshotContactHoursHtml(snapshot)}
     <strong>Certification Date:</strong> ${escapeAdminHtml(certificationDate)}
   </div>
 
@@ -4840,21 +4520,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 
   async function adminBackupRows(table, columns) {
-    const {
-      data,
-      error
-    } = await window.ctlSupabase
-      .from(table)
-      .select(columns)
-      .order("id", { ascending: true });
-
-    if (error) {
-      throw new Error(
-        `${table} could not be backed up: ${error.message}`
-      );
-    }
-
-    return data || [];
+    return selectAllRows(table, columns);
   }
 
 
@@ -4883,7 +4549,8 @@ document.addEventListener("DOMContentLoaded", async function () {
         eventRows,
         attendance,
         enrollments,
-        editors
+        editors,
+        additionalFacilitators
       ] = await Promise.all([
         adminBackupRows(
           "people",
@@ -4891,7 +4558,7 @@ document.addEventListener("DOMContentLoaded", async function () {
         ),
         adminBackupRows(
           "events",
-          "id, event_date, semester, academic_year, event_type, topic, facilitator_id, created_at, updated_at"
+          "id, event_date, semester, academic_year, event_type, topic, facilitator_id, contact_hours, created_at, updated_at"
         ),
         adminBackupRows(
           "attendance",
@@ -4904,14 +4571,16 @@ document.addEventListener("DOMContentLoaded", async function () {
         adminBackupRows(
           "authorized_editors",
           "id, auth_user_id, email, display_name, active, is_super_admin"
-        )
+        ),
+        fetchAdditionalFacilitators()
       ]);
 
       const stamp = adminBackupStamp();
 
       const files = [
         ["people", people, ["id","first_name","last_name","email","created_at","updated_at"]],
-        ["events", eventRows, ["id","event_date","semester","academic_year","event_type","topic","facilitator_id","created_at","updated_at"]],
+        ["events", eventRows, ["id","event_date","semester","academic_year","event_type","topic","facilitator_id","contact_hours","created_at","updated_at"]],
+        ["event_additional_facilitators", additionalFacilitators, ["event_id","person_id"]],
         ["attendance", attendance, ["id","event_id","person_id","created_at"]],
         ["program_enrollments", enrollments, ["id","person_id","program_name","academic_year","created_at","updated_at"]],
         ["authorized_editors", editors, ["id","auth_user_id","email","display_name","active","is_super_admin"]]
@@ -5023,10 +4692,7 @@ document.addEventListener("DOMContentLoaded", async function () {
             row[2] || ""
           ).trim();
 
-        const facilitator =
-          String(
-            row[3] || ""
-          ).trim();
+        const facilitators = parseAdminNameList(row[3]);
 
         const attendees =
           String(
@@ -5034,6 +4700,9 @@ document.addEventListener("DOMContentLoaded", async function () {
           ).trim();
 
         const errors = [];
+        let contactHours = null;
+        try { contactHours = parseContactHours(row[5]); }
+        catch (error) { errors.push(error.message); }
 
         if (!eventType) {
           errors.push(
@@ -5047,7 +4716,7 @@ document.addEventListener("DOMContentLoaded", async function () {
           );
         }
 
-        if (!facilitator) {
+        if (!facilitators.length) {
           errors.push(
             "missing facilitator"
           );
@@ -5059,7 +4728,8 @@ document.addEventListener("DOMContentLoaded", async function () {
           date,
           eventType,
           topic,
-          facilitator,
+          facilitators,
+          contactHours,
           participants:
             parseAdminNameList(
               attendees
@@ -5137,7 +4807,8 @@ document.addEventListener("DOMContentLoaded", async function () {
             <th>Semester</th>
             <th>Event Type</th>
             <th>Topic</th>
-            <th>Facilitator</th>
+            <th>Facilitators</th>
+            <th>Contact Hours</th>
             <th>Attendees</th>
             <th>Status</th>
           </tr>
@@ -5152,7 +4823,8 @@ document.addEventListener("DOMContentLoaded", async function () {
                 <td>${escapeAdminHtml(semester)}</td>
                 <td>${escapeAdminHtml(row.eventType)}</td>
                 <td>${escapeAdminHtml(row.topic)}</td>
-                <td>${escapeAdminHtml(row.facilitator)}</td>
+                <td>${escapeAdminHtml(row.facilitators.join("; "))}</td>
+                <td>${escapeAdminHtml(String(row.contactHours ?? ""))}</td>
                 <td>${row.participants.length}</td>
                 <td class="${row.errors.length ? "preview-error" : ""}">
                   ${row.errors.length ? escapeAdminHtml(row.errors.join(", ")) : "Ready"}
@@ -5232,8 +4904,8 @@ document.addEventListener("DOMContentLoaded", async function () {
             row.eventType,
           topic:
             row.topic,
-          facilitator:
-            row.facilitator,
+          facilitators: row.facilitators,
+          contactHours: row.contactHours,
           participants:
             row.participants
         });
@@ -5256,10 +4928,22 @@ document.addEventListener("DOMContentLoaded", async function () {
       bulkPreviewRecords = [];
 
       await refreshAdminReferenceData();
+      await refreshPublicAfterWrite();
 
     } catch (error) {
       console.error(error);
 
+      if (created > 0 && created < bulkPreviewRecords.length) {
+        bulkPreviewRecords = bulkPreviewRecords.slice(created);
+        // Keep only unsaved rows ready for a corrected retry.
+        const remaining = bulkPreviewRecords.map(row => [
+          row.date, row.eventType, row.topic, row.facilitators.join("; "),
+          row.participants.join("; "), row.contactHours ?? ""
+        ].join("\t")).join("\n");
+        document.getElementById("bulkEventsText").value = remaining;
+        previewBulkEvents();
+        await refreshPublicAfterWrite();
+      }
       setAdminMessage(
         `${created} event${created === 1 ? "" : "s"} were added before an error occurred. ${error?.message || ""}`.trim(),
         true
@@ -7025,6 +6709,10 @@ document.addEventListener("DOMContentLoaded", async function () {
   }
 
 
+  function eventFacilitatorNames(event) {
+    return Array.isArray(event.facilitators) ? event.facilitators : (event.facilitator ? [event.facilitator] : []);
+  }
+
   function getAllPeople() {
 
     const people =
@@ -7037,10 +6725,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     events.forEach(event => {
 
-      addPersonToMap(
-        people,
-        event.facilitator
-      );
+      eventFacilitatorNames(event).forEach(person => addPersonToMap(people, person));
 
 
       event.participants.forEach(
@@ -7199,11 +6884,7 @@ document.addEventListener("DOMContentLoaded", async function () {
   ) {
 
     if (
-      event.facilitator &&
-      exactPersonMatch(
-        event.facilitator,
-        person
-      )
+      eventFacilitatorNames(event).some(name => exactPersonMatch(name, person))
     ) {
       return true;
     }
@@ -7303,10 +6984,8 @@ document.addEventListener("DOMContentLoaded", async function () {
           event.semester,
           event.academicYear,
           event.topic,
-          event.facilitator,
-          displayPersonName(
-            event.facilitator
-          ),
+          ...eventFacilitatorNames(event),
+          ...eventFacilitatorNames(event).map(displayPersonName),
           event.type,
           ...event.participants,
           ...event.participants.map(
@@ -7369,7 +7048,8 @@ document.addEventListener("DOMContentLoaded", async function () {
         <th>AY</th>
         <th>Event Type</th>
         <th>Topic</th>
-        <th>Facilitator</th>
+        <th>Facilitators</th>
+        <th>Contact Hours</th>
       </tr>
     `;
   }
@@ -7384,7 +7064,8 @@ document.addEventListener("DOMContentLoaded", async function () {
         <th>AY</th>
         <th>Event Type</th>
         <th>Topic</th>
-        <th>Facilitator</th>
+        <th>Facilitators</th>
+        <th>Contact Hours</th>
         <th>Participants</th>
         <th>Total</th>
       </tr>
@@ -7524,10 +7205,26 @@ document.addEventListener("DOMContentLoaded", async function () {
      PERSON SUMMARY
      ========================================================= */
 
+  function contactHoursSummary(values) {
+    const recorded = values.filter(v => v !== null && v !== undefined && String(v).trim() !== "")
+      .map(Number).filter(v => Number.isFinite(v) && v >= 0);
+    const unknown = values.length - recorded.length;
+    const sum = recorded.reduce((total, hours) => total + hours, 0);
+    const formatted = Number(sum.toPrecision(12)).toString();
+    if (values.length && !recorded.length) return "Not recorded (" + unknown + " session" + (unknown === 1 ? "" : "s") + ")";
+    return formatted + (unknown ? " (" + unknown + " session" + (unknown === 1 ? "" : "s") + " without recorded hours)" : "");
+  }
+
+  function snapshotContactHoursHtml(snapshot) {
+    if (!snapshot.length || !Object.prototype.hasOwnProperty.call(snapshot[0], "Contact Hours") || Object.prototype.hasOwnProperty.call(snapshot[0], "Participants")) return "";
+    return "<strong>Total Contact Hours:</strong> " + escapeAdminHtml(contactHoursSummary(snapshot.map(row => row["Contact Hours"]))) + "<br>";
+  }
+
   function displayPersonSummary(
     person,
-    total
+    results
   ) {
+    const total = results.length;
 
     const displayName =
       displayPersonName(
@@ -7551,13 +7248,15 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     let html =
       "<strong>" +
-      displayName +
+      escapeAdminHtml(displayName) +
       "</strong>" +
 
       " &nbsp;|&nbsp; " +
 
       "<strong>Total Sessions Attended:</strong> " +
-      total;
+      total +
+      " &nbsp;|&nbsp; <strong>Total Contact Hours:</strong> " +
+      escapeAdminHtml(contactHoursSummary(results.map(event => event.contactHours)));
 
 
     if (
@@ -7715,11 +7414,10 @@ document.addEventListener("DOMContentLoaded", async function () {
 
       row.appendChild(
         createCell(
-          displayPersonName(
-            event.facilitator
-          )
+          displayParticipantList(eventFacilitatorNames(event))
         )
       );
+      row.appendChild(createCell(String(event.contactHours ?? "")));
 
 
       if (
@@ -7803,7 +7501,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     displayPersonSummary(
       person,
-      results.length
+      results
     );
 
 
@@ -8219,6 +7917,9 @@ document.addEventListener("DOMContentLoaded", async function () {
   }
 
 
+  async function loadPublicData(refresh = false) {
+    const filters = [yearSelect, throughYearSelect, semesterSelect, typeSelect].filter(Boolean);
+    const oldValues = filters.map(select => select.value);
   try {
     if (
       !window.ctlSupabase
@@ -8236,7 +7937,8 @@ document.addEventListener("DOMContentLoaded", async function () {
       peopleRows,
       eventRows,
       attendanceRows,
-      enrollmentRows
+      enrollmentRows,
+      additionalFacilitators
     ] = await Promise.all([
       selectAllRows(
         "people",
@@ -8245,7 +7947,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
       selectAllRows(
         "events",
-        "id, event_date, semester, academic_year, event_type, topic, facilitator_id, created_at, updated_at"
+        "id, event_date, semester, academic_year, event_type, topic, facilitator_id, contact_hours, created_at, updated_at"
       ),
 
       selectAllRows(
@@ -8256,7 +7958,8 @@ document.addEventListener("DOMContentLoaded", async function () {
       selectAllRows(
         "program_enrollments",
         "id, person_id, program_name, academic_year, created_at, updated_at"
-      )
+      ),
+      fetchAdditionalFacilitators()
     ]);
 
 
@@ -8362,29 +8065,17 @@ document.addEventListener("DOMContentLoaded", async function () {
       existing search/rendering interface.
     */
 
+    const additionalByEvent = groupAdditionalFacilitators(additionalFacilitators);
     events =
       eventRows.map(
         event => {
-          const facilitator =
-            peopleById.get(
-              event.facilitator_id
-            ) || "";
+          const facilitators = [...new Set(eventFacilitatorIds(event, additionalByEvent)
+            .map(id => peopleById.get(id)).filter(Boolean))];
 
-          const participantSet =
-            participantsByEvent.get(
-              event.id
-            ) || new Set();
-
-          /*
-            Defensive check: even if bad data
-            is ever inserted later, do not count
-            the facilitator twice.
-          */
-
-          if (facilitator) {
-            participantSet.delete(
-              facilitator
-            );
+          const participantSet = new Set(participantsByEvent.get(event.id) || []);
+          const facilitatorKeys = new Set(facilitators.map(personSearchIdentityKey));
+          for (const participant of participantSet) {
+            if (facilitatorKeys.has(personSearchIdentityKey(participant))) participantSet.delete(participant);
           }
 
           const participants =
@@ -8417,15 +8108,10 @@ document.addEventListener("DOMContentLoaded", async function () {
             topic:
               event.topic || "",
 
-            facilitator:
-              facilitator,
-
-            participants:
-              participants,
-
-            total:
-              participants.length +
-              (facilitator ? 1 : 0),
+            facilitators,
+            contactHours: event.contact_hours ?? null,
+            participants,
+            total: participants.length + facilitators.length,
 
             type:
               event.event_type || "",
@@ -8511,6 +8197,13 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     populateFilters();
 
+    if (refresh) {
+      filters.forEach((select, index) => {
+        if (Array.from(select.options).some(option => option.value === oldValues[index])) select.value = oldValues[index];
+      });
+      runSearch();
+      return;
+    }
 
     body.innerHTML =
       "";
@@ -8531,6 +8224,14 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     status.textContent =
       "Participation data could not be loaded.";
+    if (refresh) {
+      body.innerHTML = "";
+      hidePersonSummary();
+      updateCertificationButton(false, false);
+      throw error;
+    }
+  }
   }
 
+  await loadPublicData();
 });
