@@ -277,7 +277,7 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_HD_imKU-Jr3PXcB1T2PgqA_QzlOOZmn
   );
 </script>
 
-<script src="script.js?v=20261219-hours"></script>
+<script src="script.js?v=20261219-result-edit"></script>
 
 
 <!-- =========================================================
@@ -453,6 +453,7 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_HD_imKU-Jr3PXcB1T2PgqA_QzlOOZmn
     .search-note,
     .person-choices,
     #exportTools,
+    .ctl-result-edit,
     #pdfHelp,
     footer {
       display: none !important;
@@ -661,7 +662,7 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_HD_imKU-Jr3PXcB1T2PgqA_QzlOOZmn
 
     const headerCells =
       Array.from(
-        resultsHead.querySelectorAll("th")
+        resultsHead.querySelectorAll("th:not(.ctl-result-edit)")
       );
 
     const ayIndex =
@@ -677,7 +678,7 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_HD_imKU-Jr3PXcB1T2PgqA_QzlOOZmn
     getDisplayedRows().forEach(row => {
 
       const cells =
-        row.querySelectorAll("td");
+        row.querySelectorAll("td:not(.ctl-result-edit)");
 
       if (
         cells.length > ayIndex
@@ -839,7 +840,7 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_HD_imKU-Jr3PXcB1T2PgqA_QzlOOZmn
     const rows = [];
 
     const headerCells =
-      resultsHead.querySelectorAll("th");
+      resultsHead.querySelectorAll("th:not(.ctl-result-edit)");
 
     const headers =
       Array.from(
@@ -894,7 +895,7 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_HD_imKU-Jr3PXcB1T2PgqA_QzlOOZmn
     getDisplayedRows().forEach(row => {
 
       const cells =
-        row.querySelectorAll("td");
+        row.querySelectorAll("td:not(.ctl-result-edit)");
 
       const values =
         Array.from(
