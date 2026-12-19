@@ -270,7 +270,7 @@ document.addEventListener("DOMContentLoaded", async function () {
   function getCertificationSnapshot() {
     const headers =
       Array.from(
-        head.querySelectorAll("th")
+        head.querySelectorAll("th:not(.ctl-result-edit)")
       ).map(
         cell =>
           cell.textContent.trim()
@@ -281,7 +281,7 @@ document.addEventListener("DOMContentLoaded", async function () {
     ).map(row => {
       const values =
         Array.from(
-          row.querySelectorAll("td")
+          row.querySelectorAll("td:not(.ctl-result-edit)")
         ).map(
           cell =>
             cell.textContent.trim()
@@ -686,6 +686,7 @@ document.addEventListener("DOMContentLoaded", async function () {
      ========================================================= */
 
   function showSignedOutState() {
+    resultEditRequest++;
     currentAdminUser = null;
     currentAdminAuthorized = false;
     currentAdminCanCertify = false;
@@ -706,9 +707,12 @@ document.addEventListener("DOMContentLoaded", async function () {
     if (adminWorkspace) {
       adminWorkspace.style.display = "none";
     }
+
+    syncResultEditActions();
   }
 
   function showSignedInState(user, isAuthorized = false) {
+    if (currentAdminUser?.id !== user?.id || !isAuthorized) resultEditRequest++;
     currentAdminUser = user || null;
     currentAdminAuthorized = Boolean(isAuthorized);
 
@@ -743,6 +747,8 @@ document.addEventListener("DOMContentLoaded", async function () {
     if (currentAdminAuthorized) {
       initializeAdminWorkspace();
     }
+
+    syncResultEditActions();
   }
 
   async function isAuthorizedEditor(user) {
@@ -1402,6 +1408,17 @@ document.addEventListener("DOMContentLoaded", async function () {
       .ctl-admin-preview .preview-error {
         color: #9d2b2b;
         font-weight: 700;
+      }
+
+      .ctl-result-edit { white-space: nowrap; width: 1%; }
+      .ctl-result-edit-button {
+        height: auto;
+        min-height: 34px;
+        padding: 6px 12px;
+        font-size: .85rem;
+      }
+      @media print {
+        .ctl-result-edit { display: none !important; }
       }
 
       @media (max-width: 700px) {
@@ -2666,6 +2683,102 @@ document.addEventListener("DOMContentLoaded", async function () {
         .join("");
   }
 
+
+  let resultEditRequest = 0;
+
+  function syncResultEditActions() {
+    if (!head || !body) return;
+
+    // Remove the action column first, making repeated auth refreshes idempotent.
+    head.querySelectorAll(".ctl-result-edit").forEach(cell => cell.remove());
+    body.querySelectorAll(".ctl-result-edit").forEach(cell => cell.remove());
+
+    if (!currentAdminAuthorized) return;
+    const rows = [...body.querySelectorAll("tr[data-event-id]")];
+    if (!rows.length) return;
+
+    const headerRow = head.querySelector("tr");
+    if (!headerRow) return;
+    const actionHeader = document.createElement("th");
+    actionHeader.className = "ctl-result-edit";
+    actionHeader.scope = "col";
+    actionHeader.textContent = "Edit";
+    headerRow.appendChild(actionHeader);
+
+    rows.forEach(row => {
+      const actionCell = document.createElement("td");
+      actionCell.className = "ctl-result-edit";
+
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary ctl-result-edit-button";
+      button.textContent = "Edit";
+      button.setAttribute("aria-label", "Edit " + (row.dataset.eventTopic || "event"));
+      button.addEventListener("click", () => {
+        openResultEventEditor(row.dataset.eventId, button);
+      });
+
+      actionCell.appendChild(button);
+      row.appendChild(actionCell);
+    });
+  }
+
+  async function openResultEventEditor(eventId, button) {
+    if (!currentAdminAuthorized || !currentAdminUser) return;
+    const id = Number(eventId);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      window.alert("This result has no valid event ID.");
+      return;
+    }
+
+    const request = ++resultEditRequest;
+    const editorUserId = currentAdminUser.id;
+    button.disabled = true;
+    button.textContent = "Opening…";
+
+    try {
+      initializeAdminWorkspace();
+      const editTab = adminWorkspace?.querySelector('[data-admin-panel="editEventPanel"]');
+      const select = document.getElementById("editEventSelect");
+      const filter = document.getElementById("editEventSearch");
+      const form = document.getElementById("editEventForm");
+      if (!editTab || !select || !filter || !form) {
+        throw new Error("The event editor could not be opened.");
+      }
+
+      // Re-read from the database so an admin does not edit a stale event record.
+      await refreshAdminReferenceData();
+
+      if (request !== resultEditRequest ||
+          !currentAdminAuthorized ||
+          currentAdminUser?.id !== editorUserId) return;
+
+      if (!adminEventRecords.some(record => record.id === id)) {
+        throw new Error("This event is no longer in the database. Please refresh the search.");
+      }
+
+      filter.value = "";
+      populateOneAdminEventSelect("editEventSelect", "");
+      select.value = String(id);
+      if (select.value !== String(id)) throw new Error("The event could not be selected.");
+
+      setAdminMessage("");
+      editTab.click();
+      loadAdminEditForm(id);
+
+      const panel = document.getElementById("editEventPanel");
+      if (panel) panel.scrollIntoView({block: "start", behavior: "smooth"});
+      document.getElementById("editTopic")?.focus({preventScroll: true});
+    } catch (error) {
+      console.error(error);
+      if (request === resultEditRequest && currentAdminAuthorized && currentAdminUser?.id === editorUserId) {
+        window.alert(error?.message || "The event could not be opened. Please try again.");
+      }
+    } finally {
+      button.disabled = false;
+      button.textContent = "Edit";
+    }
+  }
 
   function loadAdminEditForm(
     eventId
@@ -7372,6 +7485,8 @@ document.addEventListener("DOMContentLoaded", async function () {
           "tr"
         );
 
+      if (event.id != null) row.dataset.eventId = String(event.id);
+      row.dataset.eventTopic = event.topic || "event";
 
       row.appendChild(
         createCell(
@@ -7454,6 +7569,8 @@ document.addEventListener("DOMContentLoaded", async function () {
       );
     });
 
+
+    syncResultEditActions();
 
     status.textContent =
       "Showing " +
